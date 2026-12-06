@@ -1153,229 +1153,77 @@ def get_shap_feature_names(pipe, model_dir: Path, model_name: str, generic: str,
 
     return [get_readable_feature_name(str(name)) for name in raw_names]
 
-def plot_shap_beeswarm_plotly(explanation, max_display=15, title="SHAP Impact Analysis", fallback_feature_names=None):
-    """Creates an interactive Plotly version of the SHAP beeswarm plot."""
-    import pandas as pd
-    import plotly.express as px
-    import numpy as np
+def plot_shap_beeswarm_plotly(explanation, max_display=15):
+    values = explanation["values"]
+    data = explanation["data"]
+    feature_names = explanation["feature_names"]
+    top_features = np.argsort(-np.abs(values).mean(axis=0), kind="stable")[:max_display]
+    top_values = values[:, top_features]
+    x_min = top_values.min()
+    bin_width = np.ptp(top_values) / 100 or 1.0
 
-    # Get values and names
-    if isinstance(explanation, dict):
-        shap_values = explanation.get("values", None)
-        feature_names = explanation.get("feature_names", [])
-        data = explanation.get("data", None)
-    elif hasattr(explanation, "values"):
-        shap_values = explanation.values
-        try:
-            feature_names = explanation.feature_names if getattr(explanation, "feature_names", None) is not None else []
-        except AttributeError:
-            feature_names = []
-        data = explanation.data if hasattr(explanation, "data") else None
-    else:
-        shap_values = None
-        feature_names = []
-        data = None
+    fig = go.Figure()
+    labels = []
+    for row, feature in enumerate(top_features):
+        label = get_readable_feature_name(feature_names[feature])
+        labels.append(label)
+        contributions = values[:, feature]
+        feature_values = data[:, feature]
 
-    if not feature_names and fallback_feature_names:
-        feature_names = fallback_feature_names
+        # Stack neighboring SHAP values vertically without changing their x position.
+        bins = np.floor((contributions - x_min) / bin_width)
+        ordered = np.argsort(bins, kind="stable")
+        groups = np.split(ordered, np.flatnonzero(np.diff(bins[ordered])) + 1)
+        offsets = np.zeros(len(contributions))
+        for group in groups:
+            steps = np.arange(len(group))
+            offsets[group] = ((steps + 1) // 2) * np.where(steps % 2 == 0, 1, -1)
+        offsets *= 0.36 / max(4, np.abs(offsets).max())
 
-    if shap_values is None:
-        return None
-
-    shap_values = np.array(shap_values)
-
-    def get_colorbar_config(vals):
-        if len(vals) == 0:
-            return [-1.0, 0.0, 1.0], ["Lower Yield", "Baseline", "Higher Yield"]
-        t_min = float(np.nanmin(vals))
-        t_max = float(np.nanmax(vals))
-        if pd.isna(t_min): t_min = -1.0
-        if pd.isna(t_max): t_max = 1.0
-        if t_min == t_max:
-            if t_min == 0:
-                t_min, t_max = -1.0, 1.0
-            else:
-                t_min, t_max = min(t_min, 0.0) - 1.0, max(t_max, 0.0) + 1.0
-        
-        tick_vals = sorted(list(set([t_min, 0.0, t_max])))
-        tick_text = []
-        for v in tick_vals:
-            if v < -1e-5:
-                tick_text.append("Lower Yield")
-            elif abs(v) <= 1e-5:
-                tick_text.append("Baseline")
-            else:
-                tick_text.append("Higher Yield")
-        return tick_vals, tick_text
-
-    # 1D waterfall style (single wafer/lot) adapted to horizontal bar
-    if len(shap_values.shape) == 1 or (len(shap_values.shape) == 2 and shap_values.shape[0] == 1):
-        if len(shap_values.shape) == 2:
-            shap_values = shap_values.flatten()
-            if data is not None:
-                try:
-                    data = np.array(data).flatten()
-                except Exception:
-                    data = None
-
-        n_vals = len(shap_values)
-        f_names = list(feature_names)
-        if len(f_names) < n_vals:
-            f_names += [f"FEATURE {j}" for j in range(len(f_names), n_vals)]
-        elif len(f_names) > n_vals:
-            f_names = f_names[:n_vals]
-            
-        readable_names = [get_readable_feature_name(str(name)) for name in f_names]
-        
-        df = pd.DataFrame({
-            "Test Parameter": readable_names,
-            "SHAP Value": shap_values,
-            "Parameter Value": data if (data is not None and len(data) == n_vals) else [np.nan] * n_vals
-        })
-        df["Absolute Impact"] = df["SHAP Value"].abs()
-        df = df.sort_values(by="Absolute Impact", ascending=False).head(max_display)
-        df = df.sort_values(by="Absolute Impact", ascending=True) # For correct top-to-bottom
-
-        fig = px.bar(
-            df, x="SHAP Value", y="Test Parameter", 
-            color="SHAP Value", 
-            color_continuous_scale=[(0, "#B71C1C"), (0.5, "#FFFF8D"), (1, "#1B5E20")],
-            color_continuous_midpoint=0,
-            title=title, 
-            hover_data={"Test Parameter": True, "Parameter Value": True, "SHAP Value": ":.4f"},
-            orientation="h"
-        )
-        
-        tick_vals, tick_text = get_colorbar_config(df["SHAP Value"])
-        
-        fig.update_layout(
-            height=250 + (30 * len(df)),
-            showlegend=False,
-            margin=dict(l=10, r=10, t=50, b=50),
-            coloraxis_showscale=True,
-            coloraxis_colorbar=dict(
-                title="Yield Impact",
-                tickvals=tick_vals,
-                ticktext=tick_text,
-                thickness=15
+        measured = np.isfinite(feature_values)
+        if measured.any():
+            low, high = np.percentile(feature_values[measured], [5, 95])
+            if low == high:
+                low, high = feature_values[measured].min(), feature_values[measured].max()
+            scale = (high - low) or 1.0
+            colors = np.clip((feature_values[measured] - low) / scale, 0, 1)
+            fig.add_scatter(
+                x=contributions[measured], y=row + offsets[measured], mode="markers",
+                name=label, customdata=feature_values[measured],
+                marker=dict(size=6, opacity=0.8, color=colors, coloraxis="coloraxis"),
+                hovertemplate="%{fullData.name}<br>SHAP value %{x:.4g}<br>Feature value %{customdata:.4g}<extra></extra>",
             )
-        )
-        fig.add_vline(x=0.0, line_dash="dash", line_color="gray", opacity=0.5)
-        return fig
+        if not measured.all():
+            fig.add_scatter(
+                x=contributions[~measured], y=row + offsets[~measured], mode="markers",
+                name=label, marker=dict(size=6, color="#88919e"),
+                hovertemplate="%{fullData.name}<br>SHAP value %{x:.4g}<br>Feature value missing<extra></extra>",
+            )
 
-    # Global Beeswarm (2D)
-    n_samples, n_features = shap_values.shape
-
-    # Calculate global importance to select top features
-    global_importance = np.abs(shap_values).mean(axis=0)
-    top_indices = np.argsort(global_importance)[::-1][:max_display]
-
-    top_feature_names = []
-    for i in top_indices:
-        if i < len(feature_names):
-            top_feature_names.append(get_readable_feature_name(feature_names[i]))
-        else:
-            top_feature_names.append(f"FEATURE {i}")
-
-    # Melt the data for plotting
-    plot_data = []
-    for idx_in_top, i in enumerate(top_indices):
-        fname = top_feature_names[idx_in_top]
-        vals = shap_values[:, i]
-        feat_vals = data[:, i] if data is not None else [np.nan] * n_samples
-        
-        for j in range(n_samples):
-            plot_data.append({
-                "Test Parameter": fname,
-                "SHAP Value": vals[j],
-                "Parameter Value": feat_vals[j]
-            })
-            
-    df_plot = pd.DataFrame(plot_data)
-    
-    # Use Plotly Scatter plot to mimic beeswarm
-    fig = px.scatter(
-        df_plot, 
-        x="SHAP Value", 
-        y="Test Parameter", 
-        color="SHAP Value",
-        color_continuous_scale=[(0, "#B71C1C"), (0.5, "#FFFF8D"), (1, "#1B5E20")],
-        color_continuous_midpoint=0,
-        title=title,
-        labels={"SHAP Value": "Yield Impact"},
-        hover_data={"Test Parameter": True, "Parameter Value": True, "SHAP Value": ":.4f"}
-    )
-    
-    # Customize aesthetic - larger marker size, no jitter on Y axis
-    fig.update_traces(
-        marker=dict(size=10, opacity=0.85, line=dict(width=0.5, color='white')),
-    )
-    
-    # Alternate background shaded rectangles (zebra striping) and divider lines
-    shapes = []
-    for i in range(len(top_feature_names)):
-        if i % 2 == 1:
-            shapes.append(dict(
-                type="rect",
-                xref="paper",
-                yref="y",
-                x0=0,
-                x1=1,
-                y0=i - 0.5,
-                y1=i + 0.5,
-                fillcolor="rgba(0,0,0,0.03)",
-                layer="below",
-                line=dict(width=0),
-            ))
-            
-    for i in range(len(top_feature_names) + 1):
-        shapes.append(dict(
-            type="line",
-            xref="paper",
-            yref="y",
-            x0=0,
-            x1=1,
-            y0=i - 0.5,
-            y1=i - 0.5,
-            line=dict(color="rgba(0,0,0,0.08)", width=1.5),
-            layer="below"
-        ))
-        
-    tick_vals, tick_text = get_colorbar_config(df_plot["SHAP Value"])
-        
+    fig.add_vline(x=0, line_dash="dash", line_color="gray")
     fig.update_layout(
-        height=200 + (40 * len(top_indices)),
+        height=112 + 32 * len(labels),
+        margin=dict(l=24, r=24, t=24, b=48),
         showlegend=False,
-        yaxis=dict(
-            categoryorder="array",
-            categoryarray=list(reversed(top_feature_names)),
-            title="",
-            showgrid=False,
-            zeroline=False,
-            range=[-0.6, len(top_feature_names) - 0.4]
+        xaxis_title="SHAP value (model output units)",
+        yaxis=dict(tickmode="array", tickvals=list(range(len(labels))), ticktext=labels,
+                   range=[len(labels) - 0.5, -0.5], automargin=True, zeroline=False),
+        coloraxis=dict(
+            cmin=0, cmax=1, colorscale=["#2563eb", "#ba1760"],
+            colorbar=dict(title="Feature value", tickvals=[0, 1], ticktext=["Low", "High"]),
         ),
-        xaxis=dict(
-            title="Yield Impact",
-            showgrid=True,
-            gridcolor="rgba(0,0,0,0.06)",
-            zeroline=False
-        ),
-        template="plotly_white",
-        margin=dict(l=10, r=10, t=50, b=50),
-        coloraxis_showscale=True,
-        coloraxis_colorbar=dict(
-            title="Yield Impact",
-            tickvals=tick_vals,
-            ticktext=tick_text,
-            thickness=15
-        ),
-        shapes=shapes
     )
-    
-    # Add vertical reference line at 0 (dashed line like the reference image)
-    fig.add_vline(x=0.0, line_dash="dash", line_color="gray", opacity=0.5)
-    
     return fig
+
+
+@st.cache_data(show_spinner="Computing SHAP values for historical rows...", max_entries=24)
+def load_historical_shap_figure(model_path, reference_path, artifact_mtimes):
+    """File timestamps in the cache key invalidate plots when artifacts are updated."""
+    from ml_yield_prediction import explain_historical_predictions
+
+    explanation, target = explain_historical_predictions(model_path, reference_path)
+    return plot_shap_beeswarm_plotly(explanation), len(explanation["values"]), target
+
 
 @st.cache_data(show_spinner=False)
 def get_historical_inventory(generic: str):
@@ -2740,6 +2588,8 @@ elif app_mode == "Wafer Analytics & Prediction":
                             "details": result.get("predictions", {}),
                             "shap_data": result.get("shap_data", {}),
                             "shap_errors": result.get("shap_errors", {}),
+                            "model_paths": result.get("model_paths", {}),
+                            "reference_path": result.get("reference_path"),
                             "curr_df": result.get("curr_df", None),
                             "full_df": result.get("full_df", None),
                             "limit_map": result.get("limit_map", {}),
@@ -3543,168 +3393,133 @@ elif app_mode == "Wafer Analytics & Prediction":
 
         st.write("### 🌍 Multi-Level Explainability Analysis")
         shap_data = res.get("shap_data", {})
-        available_models = list(shap_data.keys()) if shap_data else []
-        if not available_models:
-            model_dir_str = res.get("model_dir", "")
-            if model_dir_str:
-                model_dir = Path(model_dir_str)
-                available_models = [f.stem.replace("model_", "").replace(f"_{p_generic}", "") for f in model_dir.glob(f"model_*_{p_generic}.joblib")]
-        
-        default_idx = 0
-        for i, m_name in enumerate(available_models):
-            if m_name.lower() == "xgboost": default_idx = i; break
-        selected_model = st.selectbox("Select Performance Model for Interpretation Analysis:", options=available_models, index=default_idx, key="explainability_model_sel")
-        
-        tab_feature, tab_wafer, tab_map = st.tabs(["Feature Heatmap", "Wafer Summary", "Wafer Map (GDBN)"])
+        available_models = list(res.get("details") or shap_data)
+        preferred_models = [name for name in available_models if name in shap_data] or available_models
+        default_model = next(
+            (name for name in preferred_models if name.lower() == "xgboost"),
+            preferred_models[0] if preferred_models else None,
+        )
+        selected_model = st.selectbox(
+            "Select Performance Model for Interpretation Analysis",
+            options=available_models,
+            index=available_models.index(default_model) if default_model else None,
+            key="explainability_model_sel",
+        )
+
+        tab_feature, tab_wafer, tab_map = st.tabs(["SHAP Beeswarm", "Wafer Summary", "Wafer Map (GDBN)"])
         with tab_feature:
-            st.markdown("#### How Probe Parameters Affect Predicted FT Statistics")
-            if shap_data:
+            if selected_model:
+                model_dir = Path(res["model_dir"]) if res.get("model_dir") else None
+                saved_model = res.get("model_paths", {}).get(selected_model)
+                if saved_model:
+                    model_path = Path(saved_model)
+                elif model_dir:
+                    preferred = model_dir / f"model_{selected_model}_{p_generic}_{p_partname}.joblib"
+                    model_path = preferred if preferred.is_file() else model_dir / f"model_{selected_model}_{p_generic}.joblib"
+                else:
+                    model_path = None
+
+                reference_path = (
+                    Path(res["reference_path"]) if res.get("reference_path")
+                    else ml_yield_prediction.training_reference_path(model_dir, p_generic)
+                )
                 try:
-                    import plotly.express as px
-                    import numpy as np
-                    
-                    top_model_name = selected_model
-                    if top_model_name not in shap_data:
-                        st.warning(f"SHAP data not available for `{top_model_name}` in this tab.")
-                        st.stop()
-                        
-                    s_dict = shap_data[top_model_name]
-                    
-                    # Safely flatten arrays in case they were nested accidentally
-                    vals = np.array(s_dict["values"]).flatten()
-                    feature_names = s_dict["feature_names"][:len(vals)]
-                    
-                    # Map TP_ feature names to readable probe parameter descriptions
-                    readable_names = [get_readable_feature_name(fn) for fn in feature_names]
-                    
-                    df_heat = pd.DataFrame({
-                        "Test Parameter": readable_names,
-                        "SHAP Contribution": vals
-                    })
-                    
-                    # Sort by absolute impact and take top 15
-                    df_heat["Absolute"] = df_heat["SHAP Contribution"].abs()
-                    df_heat = df_heat.sort_values(by="Absolute", ascending=False).head(15)
-                    
-                    # Plotly bar likes ascending order for correct top-to-bottom rendering
-                    df_heat = df_heat.sort_values(by="Absolute", ascending=True)
-                    
-                    fig_heat = px.bar(
-                        df_heat, 
-                        y="Test Parameter", 
-                        x="SHAP Contribution", 
-                        color="SHAP Contribution",
-                        color_continuous_scale=[(0, "#B71C1C"), (0.5, "#FFFF8D"), (1, "#1B5E20")],
-                        color_continuous_midpoint=0,
-                        title=f"How Probe Parameters Drive FT Prediction — {top_model_name}",
-                        orientation="h"
+                    if model_path is None or not model_path.is_file() or not reference_path.is_file():
+                        raise FileNotFoundError("The selected model or its historical feature data is unavailable.")
+                    explainer_path = model_path.with_name(model_path.name.replace("model_", "explainer_", 1))
+                    artifact_mtimes = (
+                        model_path.stat().st_mtime_ns,
+                        reference_path.stat().st_mtime_ns,
+                        explainer_path.stat().st_mtime_ns if explainer_path.is_file() else None,
+                    )
+                    figure, row_count, target = load_historical_shap_figure(
+                        model_path, reference_path, artifact_mtimes,
                     )
                     with st.container(border=True):
-                        st.plotly_chart(fig_heat, width="stretch")
-                    
-                    explained_target = s_dict.get("target_name", "selected model output")
+                        st.plotly_chart(figure, width="stretch")
                     st.caption(
-                        f"Contributions to {explained_target}, in model output units, relative to the training-reference prediction. "
-                        "Red indicates a lower prediction; green indicates a higher prediction."
+                        f"Each dot represents one of {row_count} reference rows. SHAP values explain {target}. "
+                        "Features are ranked by mean absolute SHAP value. "
+                        "Color shows the feature value on a scale specific to each feature."
                     )
-                except Exception as e:
-                    st.error(f"Could not render Feature Heatmap: {e}")
-            else:
-                if res.get("shap_errors"):
-                    with st.expander("Why SHAP is unavailable"):
-                        for name, error in res["shap_errors"].items():
-                            st.write(f"{name}: {error}")
-                # Permutation Importance Fallback for Feature Heatmap
-                st.info("SHAP explainer not available. Using **Permutation Importance** to show probe parameter impact on FT predictions.")
-                try:
-                    import joblib
-                    from sklearn.inspection import permutation_importance
-                    import plotly.express as px
-                    
-                    model_dir_str = res.get("model_dir", "")
-                    model_dir = Path(model_dir_str) if model_dir_str else None
-                    
-                    if model_dir and model_dir.exists():
-                        model_files = list(model_dir.glob(f"model_*_{p_generic}.joblib"))
-                        ref_path = model_dir / f"merged_features_{p_generic}.csv"
-                        
-                        if model_files and ref_path.exists():
-                            pipe = joblib.load(model_files[0])
-                            from utils import patch_sklearn_estimator
-                            patch_sklearn_estimator(pipe)
-                            m_name = model_files[0].stem.replace("model_", "").replace(f"_{p_generic}", "")
-                            
-                            bg_df = pd.read_csv(ref_path)
-                            meta_drop = ["y", "parent_folder", "lot_id", "file_name", "file_path"]
-                            ft_cols = [c for c in bg_df.columns if str(c).startswith("FT_")]
-                            feature_cols = [c for c in bg_df.columns if c not in meta_drop and c not in ft_cols]
-                            X_bg = bg_df[feature_cols].apply(pd.to_numeric, errors='coerce')
-                            X_bg.columns = ml_train_model.sanitize_feature_names(list(X_bg.columns))
-                            
-                            if hasattr(pipe, "feature_names_in_"):
-                                X_bg = X_bg.reindex(columns=pipe.feature_names_in_, fill_value=0)
-                            
-                            # Target: use full multi-output FT_ columns to match model output dimensionality
-                            if ft_cols:
-                                y_bg = bg_df[ft_cols].apply(pd.to_numeric, errors='coerce')
-                                y_bg = y_bg.dropna(axis=1, how='all').fillna(y_bg.median(numeric_only=True)).fillna(0.0)
-                            elif "y" in bg_df.columns:
-                                y_bg = pd.to_numeric(bg_df["y"], errors='coerce').fillna(0).to_frame()
-                            else:
-                                y_bg = None
-                            
-                            if y_bg is not None:
-                                valid_mask = X_bg.notna().all(axis=1)
-                                X_bg = X_bg[valid_mask].fillna(0)
-                                y_bg = y_bg[valid_mask]
-                                
-                                with st.spinner("Computing feature importance impact..."):
-                                    X_sub = X_bg.head(20)
-                                    y_sub = y_bg.head(20)
-                                    perm_result = permutation_importance(
-                                        pipe, X_sub, y_sub, n_repeats=2, random_state=42, n_jobs=1
+                except Exception as error:
+                    st.info(f"SHAP beeswarm unavailable for {selected_model}. {error}")
+                    if model_path is not None and model_path.is_file() and reference_path.is_file():
+                        with st.expander("Permutation importance"):
+                            try:
+                                import joblib
+                                from sklearn.inspection import permutation_importance
+                                import plotly.express as px
+
+                                pipe = joblib.load(model_path)
+                                from utils import patch_sklearn_estimator
+                                patch_sklearn_estimator(pipe)
+
+                                bg_df = pd.read_csv(reference_path)
+                                meta_drop = ml_yield_prediction.PREDICTION_METADATA
+                                ft_cols = [c for c in bg_df.columns if str(c).startswith("FT_")]
+                                feature_cols = [c for c in bg_df.columns if c not in meta_drop and c not in ft_cols]
+                                X_bg = bg_df[feature_cols].apply(pd.to_numeric, errors='coerce')
+                                X_bg.columns = ml_train_model.sanitize_feature_names(list(X_bg.columns))
+
+                                if hasattr(pipe, "feature_names_in_"):
+                                    X_bg = X_bg.reindex(columns=pipe.feature_names_in_, fill_value=0)
+
+                                # Target: use full multi-output FT_ columns to match model output dimensionality
+                                if ft_cols:
+                                    y_bg = bg_df[ft_cols].apply(pd.to_numeric, errors='coerce')
+                                    y_bg = y_bg.dropna(axis=1, how='all').fillna(y_bg.median(numeric_only=True)).fillna(0.0)
+                                elif "y" in bg_df.columns:
+                                    y_bg = pd.to_numeric(bg_df["y"], errors='coerce').fillna(0).to_frame()
+                                else:
+                                    y_bg = None
+
+                                if y_bg is not None:
+                                    valid_mask = X_bg.notna().all(axis=1)
+                                    X_bg = X_bg[valid_mask].fillna(0)
+                                    y_bg = y_bg[valid_mask]
+
+                                    with st.spinner("Computing feature importance impact..."):
+                                        X_sub = X_bg.head(20)
+                                        y_sub = y_bg.head(20)
+                                        perm_result = permutation_importance(
+                                            pipe, X_sub, y_sub, n_repeats=2, random_state=42, n_jobs=1
+                                        )
+
+                                    imp_df = pd.DataFrame({
+                                        "Feature": X_bg.columns,
+                                        "Importance": perm_result.importances_mean
+                                    }).sort_values(by="Importance", ascending=False).head(15)
+
+                                    # Add readable feature names
+                                    imp_df["Probe Parameter"] = imp_df["Feature"].apply(get_readable_feature_name)
+                                    imp_df = imp_df.sort_values(by="Importance", ascending=True)
+
+                                    fig_heat = px.bar(
+                                        imp_df, y="Probe Parameter", x="Importance",
+                                        color="Importance", color_continuous_scale="Viridis",
+                                        title=f"Probe Parameter Impact on FT Prediction — {selected_model}",
+                                        orientation="h"
                                     )
-                                
-                                imp_df = pd.DataFrame({
-                                    "Feature": X_bg.columns,
-                                    "Importance": perm_result.importances_mean
-                                }).sort_values(by="Importance", ascending=False).head(15)
-                                
-                                # Add readable feature names
-                                imp_df["Probe Parameter"] = imp_df["Feature"].apply(get_readable_feature_name)
-                                imp_df = imp_df.sort_values(by="Importance", ascending=True)
-                                
-                                fig_heat = px.bar(
-                                    imp_df, y="Probe Parameter", x="Importance",
-                                    color="Importance", color_continuous_scale="Viridis",
-                                    title=f"Probe Parameter Impact on FT Prediction — {m_name}",
-                                    orientation="h"
-                                )
-                                fig_heat.update_layout(height=500)
-                                st.plotly_chart(fig_heat, width="stretch")
-                                st.caption("Higher importance = shuffling this probe parameter causes larger drop in FT prediction accuracy.")
-                            else:
-                                st.warning("No target columns found for importance analysis.")
-                        else:
-                            st.warning("Model or training data not found.")
-                    else:
-                        st.warning("Model directory not available.")
-                except Exception as e:
-                    st.error(f"Could not compute Feature Importance: {e}")
+                                    fig_heat.update_layout(height=500)
+                                    st.plotly_chart(fig_heat, width="stretch")
+                                    st.caption("Higher importance = shuffling this probe parameter causes larger drop in FT prediction accuracy.")
+                                else:
+                                    st.warning("No target columns found for importance analysis.")
+                            except Exception as e:
+                                st.error(f"Could not compute Feature Importance: {e}")
+
+            else:
+                st.info("Run a prediction to see a SHAP beeswarm for an available model.")
 
         with tab_wafer:
             st.markdown(f"### Wafer **{p_lot_id}** is classified as **Grade {grade} ({desc})** risk")
             st.markdown("#### Primary factors:")
             
             # Analyze SHAP top factors
-            if shap_data:
+            s_dict = shap_data.get(selected_model)
+            if s_dict:
                 try:
-                    top_model_name = selected_model
-                    if top_model_name not in shap_data:
-                        st.info(f"SHAP details for `{top_model_name}` are not available for this wafer instance.")
-                        st.stop()
-                        
-                    s_dict = shap_data[top_model_name]
                     vals = np.array(s_dict.get("values", [])).flatten()
                     feature_names = list(s_dict.get("feature_names", []))
                     pair_count = min(len(feature_names), len(vals))
@@ -3731,6 +3546,8 @@ elif app_mode == "Wafer Analytics & Prediction":
                         st.caption("SHAP factor details were unavailable for this wafer.")
                 except Exception as shap_err:
                     st.caption(f"Could not summarize SHAP factors: {shap_err}")
+            elif selected_model:
+                st.caption(f"Individual SHAP contributions are unavailable for {selected_model} on this wafer.")
             
             # Add spatial text
             gdbn_count = spatial_res.get("gdbn_count", 0)

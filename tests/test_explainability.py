@@ -10,7 +10,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 
-from waferpulse.core.explainability import explain_prediction
+from waferpulse.core.explainability import explain_prediction, explain_predictions
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -29,6 +29,14 @@ def test_linear_shap_without_saved_explainer_matches_selected_prediction(wrapped
     )
     baseline = explain_prediction(pipe, background, background, Path("missing.joblib"), 1)
     np.testing.assert_allclose(baseline["base_values"], pipe.predict(background)[:, 1].mean())
+
+    batch = explain_predictions(pipe, background, background, Path("missing.joblib"), 1)
+    assert batch["feature_names"] == ["probe_a", "probe_b"]
+    assert batch["values"].shape == batch["data"].shape == background.shape
+    np.testing.assert_allclose(batch["values"][0], baseline["values"])
+    np.testing.assert_allclose(
+        batch["base_values"] + batch["values"].sum(axis=1), pipe.predict(background)[:, 1]
+    )
 
 
 @pytest.mark.parametrize("whiten", [False, True])

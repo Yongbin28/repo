@@ -31,6 +31,54 @@ logger = logging.getLogger(__name__)
 BASE_DIR = ROOT_DIR
 IF_FROZEN = getattr(sys, 'frozen', False)
 
+PREDICTION_METADATA = {"y", "parent_folder", "lot_id", "file_name", "file_path", "TP_y", "TP_pass_count"}
+
+
+def training_reference_path(model_dir, generic):
+    filename = f"merged_features_{generic}.csv"
+    if model_dir and (candidate := Path(model_dir) / filename).is_file():
+        return candidate
+    return BASE_DIR / filename
+
+
+def _reference_schema(reference):
+    ft_columns = [name for name in reference.columns if name.startswith("FT_")]
+    features = [name for name in reference.columns if name not in PREDICTION_METADATA and name not in ft_columns]
+    targets = list(reference[ft_columns].dropna(axis=1, how="all").columns) if ft_columns else ["y"]
+    return features, targets
+
+
+def _yield_target_index(targets):
+    for name in ("FT_y", "y"):
+        if name in targets:
+            return targets.index(name)
+    return 0
+
+
+def _aligned_reference(reference, feature_columns, columns):
+    background = reference[feature_columns].apply(pd.to_numeric, errors="coerce")
+    background.columns = ml_train_model.sanitize_feature_names(list(background.columns))
+    return background.reindex(columns=columns) if columns is not None else background
+
+
+def explain_historical_predictions(model_path, reference_path):
+    """Explain a representative set of the product's historical feature rows."""
+    from waferpulse.core.explainability import explain_predictions
+
+    reference = pd.read_csv(reference_path)
+    if len(reference) < 2:
+        raise ValueError("At least two historical feature rows are needed for a beeswarm.")
+
+    feature_columns, targets = _reference_schema(reference)
+    target_index = _yield_target_index(targets)
+    pipe = joblib.load(model_path)
+    patch_sklearn_estimator(pipe)
+    background = _aligned_reference(reference, feature_columns, getattr(pipe, "feature_names_in_", None))
+    rows = background.sample(n=200, random_state=42) if len(background) > 200 else background
+    explainer_path = model_path.with_name(model_path.name.replace("model_", "explainer_", 1))
+    explanation = explain_predictions(pipe, rows, background, explainer_path, target_index)
+    return explanation, targets[target_index]
+
 
 class YieldPredictor:
     """Manages the end-to-end yield prediction pipeline from raw STDF/CSV data."""
@@ -297,22 +345,12 @@ class YieldPredictor:
             
 
             # 3. Align with training set
-            ref_path = (self.model_dir / f"merged_features_{self.generic}.csv") if self.model_dir else None
-            if not ref_path or not ref_path.exists():
-                ref_path = BASE_DIR / f"merged_features_{self.generic}.csv"
-            
-            meta_drop = ["y", "parent_folder", "lot_id", "file_name", "file_path", "TP_y", "TP_pass_count"]
-            if ref_path and ref_path.exists():
+            ref_path = training_reference_path(self.model_dir, self.generic)
+            if ref_path.is_file():
                 df_ref = pd.read_csv(ref_path)
-                all_cols = df_ref.columns
-                ft_cols_all = [c for c in all_cols if str(c).startswith("FT_")]
-                exp_cols = [c for c in all_cols if c not in meta_drop and not str(c).startswith("FT_")]
-                if ft_cols_all:
-                    y_ref = df_ref[ft_cols_all].dropna(axis=1, how='all')
-                    targets_schema = list(y_ref.columns)
-                else:
-                    targets_schema = ["y"]
+                exp_cols, targets_schema = _reference_schema(df_ref)
             else:
+                df_ref = None
                 # Robust fallback to feature_names json
                 exp_cols = []
                 if self.model_dir:
@@ -327,7 +365,7 @@ class YieldPredictor:
                         except Exception:
                             pass
                 if not exp_cols:
-                    exp_cols = [c for c in fd.keys() if c not in meta_drop and not str(c).startswith("FT_")]
+                    exp_cols = [c for c in fd if c not in PREDICTION_METADATA and not c.startswith("FT_")]
                 targets_schema = ["y"]
             
             X = pd.DataFrame([fd])
@@ -338,6 +376,7 @@ class YieldPredictor:
             
             # 4. Inference
             preds, valid = {}, []
+            model_paths = {}
             shap_data_dict = {}
             shap_errors = {}
             for m_path in self.models:
@@ -386,17 +425,16 @@ class YieldPredictor:
                             "y": preds[m_name],
                             "predicted_yield_pct": pred_yield_pct,
                         }
+                    model_paths[m_name] = str(m_path)
                     
                     # Build linear SHAP from the current model, not a stale pickle.
                     from waferpulse.core.explainability import explain_prediction
                     explainer_path = m_path.parent / m_path.name.replace("model_", "explainer_")
                     try:
                         background = None
-                        if ref_path and ref_path.exists():
-                            background = df_ref[exp_cols].apply(pd.to_numeric, errors="coerce").copy()
-                            background.columns = ml_train_model.sanitize_feature_names(list(background.columns))
-                            background = background.reindex(columns=X_aligned.columns)
-                        target_index = targets_schema.index("FT_y") if "FT_y" in targets_schema else (targets_schema.index("y") if "y" in targets_schema else 0)
+                        if df_ref is not None:
+                            background = _aligned_reference(df_ref, exp_cols, X_aligned.columns)
+                        target_index = _yield_target_index(targets_schema)
                         shap_data_dict[m_name] = explain_prediction(
                             pipe, X_aligned, background, explainer_path, target_index
                         )
@@ -414,6 +452,8 @@ class YieldPredictor:
             return {
                 "status": "success",
                 "predictions": preds,
+                "model_paths": model_paths,
+                "reference_path": str(ref_path),
                 "shap_data": shap_data_dict,
                 "shap_errors": shap_errors,
                 "average_prediction": float(np.mean(valid)),
