@@ -54,6 +54,7 @@ dataset/*
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/model_ElasticNet_*.joblib
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/model_Lasso_*.joblib
+!dataset/J750/DDR4SDRAM_MT40A1G8/Model/model_XGBoost_DDR4SDRAM.joblib
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/explainer_ElasticNet_*.joblib
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/explainer_Lasso_*.joblib
 !dataset/J750/DDR4SDRAM_MT40A1G8/Model/feature_names_*.json
@@ -67,6 +68,7 @@ dataset/*
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/model_ElasticNet_*.joblib
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/model_Lasso_*.joblib
+!dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/model_ExtraTrees_DDR5DRAM.joblib
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/explainer_ElasticNet_*.joblib
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/explainer_Lasso_*.joblib
 !dataset/J750/DDR5DRAM_MT41K256M16-MT/Model/feature_names_*.json

@@ -75,13 +75,20 @@ def explain_predictions(pipe, rows, background, explainer_path, target_index=0):
         base_values = np.full(len(rows), target_predictions.mean())
     else:
         import shap
+        from shap.utils._exceptions import InvalidModelError
 
-        if not explainer_path.exists():
-            raise FileNotFoundError(f"No SHAP explainer for {explainer_path.name}")
+        # Use the fitted estimator for the requested target. A saved tree explainer
+        # may have been serialized for a different target or with another SHAP version.
+        try:
+            explainer = shap.TreeExplainer(estimator, feature_perturbation="tree_path_dependent")
+        except InvalidModelError:
+            if not explainer_path.is_file():
+                raise FileNotFoundError(f"No SHAP explainer for {explainer_path.name}") from None
+            explainer = joblib.load(explainer_path)
         transformed = pipe[:-1].transform(rows)
         data = np.asarray(transformed)
         names = list(pipe[:-1].get_feature_names_out())
-        explanation = joblib.load(explainer_path)(transformed)
+        explanation = explainer(transformed)
         values = np.asarray(explanation.values)
         if values.ndim == 3:
             values = values[:, :, target_index]

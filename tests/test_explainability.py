@@ -9,8 +9,28 @@ from sklearn.multioutput import MultiOutputRegressor
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
+from sklearn.ensemble import ExtraTreesRegressor
 
 from waferpulse.core.explainability import explain_prediction, explain_predictions
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_tree_shap_without_saved_explainer_matches_selected_prediction(wrapped, tmp_path):
+    pytest.importorskip("shap")
+    rows = pd.DataFrame({"probe_a": [1., 2., 4., 8.], "probe_b": [7., 3., np.nan, 2.]})
+    targets = np.column_stack([rows["probe_a"] * 10, rows["probe_b"].fillna(4) * 3])
+    tree = ExtraTreesRegressor(n_estimators=3, random_state=42)
+    estimator = MultiOutputRegressor(tree) if wrapped else tree
+    pipe = make_pipeline(SimpleImputer(), estimator).fit(rows, targets)
+
+    explanation = explain_predictions(pipe, rows, None, tmp_path / "missing.joblib", target_index=1)
+
+    assert explanation["feature_names"] == list(rows.columns)
+    assert explanation["values"].shape == rows.shape
+    np.testing.assert_allclose(
+        explanation["base_values"] + explanation["values"].sum(axis=1),
+        pipe.predict(rows)[:, 1],
+    )
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
